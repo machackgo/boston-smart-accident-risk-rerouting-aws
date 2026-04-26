@@ -1,44 +1,82 @@
 """
-database.py — Cloud SQL (PostgreSQL) connection and prediction logging.
+database.py — Database connection and prediction logging.
 
-Uses the Cloud SQL Python Connector for IAM-based authentication from Cloud Run.
-The connection pool is created once (lazy) and reused across background tasks.
-A DB failure never raises to the caller — errors are printed and swallowed so
-the prediction response is always returned to the user.
+Connection mode is selected at startup (checked in this order):
+
+  1. DATABASE_URL env var — direct SQLAlchemy URL for any PostgreSQL
+     (AWS RDS, Supabase, Neon, etc.)
+
+  2. USE_SQLITE_FALLBACK=true — in-memory SQLite loaded from the bundled
+     data/crashes_cache.parquet file. No external database needed.
+     Crash-read endpoints work fully; prediction logging silently no-ops
+     (no route_predictions table exists in the SQLite).
+
+  3. Cloud SQL Python Connector — GCP Cloud Run production path (default).
+     Used when neither of the above env vars is set.
+
+A DB failure in log_prediction() never raises to the caller — errors are
+printed and swallowed so the prediction response is always returned to the user.
 """
 
+import os
 import sqlalchemy
-from google.cloud.sql.connector import Connector
-from src.secrets import get_secret
+from pathlib import Path
 
-_INSTANCE  = "boston-rerouting:us-central1:boston-risk-postgres"
-_DB_NAME   = "boston_risk_db"
-_DB_USER   = "postgres"
+_DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+_USE_SQLITE   = os.environ.get("USE_SQLITE_FALLBACK", "false").lower() == "true"
+
+_INSTANCE = "boston-rerouting:us-central1:boston-risk-postgres"
+_DB_NAME  = "boston_risk_db"
+_DB_USER  = "postgres"
 
 _engine: sqlalchemy.engine.Engine | None = None
+
+_PARQUET_PATH = Path(__file__).resolve().parents[1] / "data" / "crashes_cache.parquet"
+
+
+def _make_sqlite_engine() -> sqlalchemy.engine.Engine:
+    """Load crash data from the bundled parquet into an in-memory SQLite database."""
+    import pandas as pd
+    engine = sqlalchemy.create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+    )
+    df = pd.read_parquet(_PARQUET_PATH)
+    df.to_sql("boston_crashes", engine, index=False, if_exists="replace")
+    print(f"[database] SQLite fallback: loaded {len(df):,} crash rows from parquet")
+    return engine
 
 
 def _get_engine() -> sqlalchemy.engine.Engine:
     global _engine
     if _engine is None:
-        connector = Connector()
+        if _DATABASE_URL:
+            _engine = sqlalchemy.create_engine(_DATABASE_URL, pool_pre_ping=True)
+            print("[database] Using DATABASE_URL connection")
+        elif _USE_SQLITE:
+            _engine = _make_sqlite_engine()
+        else:
+            from google.cloud.sql.connector import Connector
+            from src.secrets import get_secret
 
-        def _getconn():
-            return connector.connect(
-                _INSTANCE,
-                "pg8000",
-                user=_DB_USER,
-                password=get_secret("cloudsql-postgres-password"),
-                db=_DB_NAME,
+            connector = Connector()
+
+            def _getconn():
+                return connector.connect(
+                    _INSTANCE,
+                    "pg8000",
+                    user=_DB_USER,
+                    password=get_secret("cloudsql-postgres-password"),
+                    db=_DB_NAME,
+                )
+
+            _engine = sqlalchemy.create_engine(
+                "postgresql+pg8000://",
+                creator=_getconn,
+                pool_size=2,       # small pool — logging writes are infrequent
+                max_overflow=0,    # never exceed pool_size connections
+                pool_pre_ping=True,
             )
-
-        _engine = sqlalchemy.create_engine(
-            "postgresql+pg8000://",
-            creator=_getconn,
-            pool_size=2,       # small pool — logging writes are infrequent
-            max_overflow=0,    # never exceed pool_size connections
-            pool_pre_ping=True,
-        )
     return _engine
 
 
